@@ -70,6 +70,12 @@ defaults write local.quota.codexbar OrbitBarMenuBarStyle -string monochrome
 defaults write local.quota.codexbar OrbitBarMenuBarStyle -string native
 ```
 
+如需自定义 `codexbar-summary.json` 路径（默认读取 `~/Library/Application Support/CodexBar/codexbar-summary.json`，也支持环境变量 `ORBITBAR_SUMMARY_PATH`）：
+
+```bash
+defaults write local.quota.codexbar OrbitBarSummaryPath -string "/path/to/codexbar-summary.json"
+```
+
 ## 一键卸载与还原
 
 ```bash

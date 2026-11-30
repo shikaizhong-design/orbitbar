@@ -77,6 +77,12 @@ defaults write local.quota.codexbar OrbitBarMenuBarStyle -string monochrome
 defaults write local.quota.codexbar OrbitBarMenuBarStyle -string native
 ```
 
+Optional custom summary JSON path (defaults to `~/Library/Application Support/CodexBar/codexbar-summary.json`, or `ORBITBAR_SUMMARY_PATH` env var):
+
+```bash
+defaults write local.quota.codexbar OrbitBarSummaryPath -string "/path/to/codexbar-summary.json"
+```
+
 ## Uninstall
 
 Restore the exact original executable and remove `OrbitBar.dylib`:

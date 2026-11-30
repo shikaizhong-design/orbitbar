@@ -3,3 +3,5 @@
 *.dylib
 *.o
 *.orbitbar-backup
+__pycache__/
+*.pyc

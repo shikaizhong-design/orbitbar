@@ -8,6 +8,10 @@ SKIP_RESTART=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --app)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "Error: --app requires a path argument." >&2
+        exit 2
+      fi
       APP_PATH="$2"
       shift 2
       ;;
@@ -90,7 +94,7 @@ fi
 
 mkdir -p "$FRAMEWORKS_DIR" "$BACKUP_DIR"
 rm -f "$APP_PATH/Contents/MacOS/CodexBar.orbitbar-backup"
-if [[ ! -f "$BACKUP_BIN" ]]; then
+if ! otool -L "$EXEC_PATH" | grep -Fq "$DYLIB_INSTALL_NAME"; then
   cp -p "$EXEC_PATH" "$BACKUP_BIN"
 fi
 
@@ -106,8 +110,14 @@ codesign --verify --deep --strict "$APP_PATH"
 echo "4/4 Done!"
 if [[ "$SKIP_RESTART" -eq 0 ]]; then
   UID_NUM="$(id -u)"
-  LABEL="local.quota.codexbar.menubar"
-  if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+  LABEL="${ORBITBAR_LAUNCHD_LABEL:-}"
+  if [[ -z "$LABEL" && -f "$APP_PATH/Contents/Info.plist" ]]; then
+    BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)"
+    if [[ -n "$BUNDLE_ID" ]]; then
+      LABEL="${BUNDLE_ID}.menubar"
+    fi
+  fi
+  if [[ -n "$LABEL" ]] && launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
     launchctl kickstart -k "gui/${UID_NUM}/${LABEL}"
   else
     open -a "$APP_PATH"

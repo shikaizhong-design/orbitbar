@@ -1,8 +1,9 @@
-.PHONY: build install uninstall clean
+.PHONY: build test install uninstall clean
 
 ARCH ?= $(shell uname -m)
 BUILD_DIR := .build
 DYLIB := $(BUILD_DIR)/OrbitBar.dylib
+TEST_BIN := $(BUILD_DIR)/orbitbar-tests
 
 build:
 	@mkdir -p $(BUILD_DIR)
@@ -14,6 +15,14 @@ build:
 		-o $(DYLIB)
 	@rm -f $(BUILD_DIR)/orbitbar_init.o
 	@ls -lh $(DYLIB)
+
+test:
+	@mkdir -p $(BUILD_DIR)
+	swiftc -parse-as-library -DPREVIEW_PNG -target $(ARCH)-apple-macosx14.0 \
+		Sources/OrbitBar.swift Tests/OrbitBarTests.swift -o $(TEST_BIN)
+	@$(TEST_BIN)
+	@python3 -m unittest discover -s Tests -v
+	@bash -n Scripts/install.sh Scripts/uninstall.sh
 
 install:
 	@chmod +x Scripts/install.sh Scripts/uninstall.sh Scripts/patch_macho.py

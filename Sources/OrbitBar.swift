@@ -33,7 +33,7 @@ enum MenuBarIconStyle: String {
     }
 }
 
-private enum OrbitMeta {
+enum OrbitMeta {
     static let version = "0.1.0"
 
     static func rewriteAboutTitleIfNeeded(_ title: String) -> String? {
@@ -78,23 +78,31 @@ private enum OrbitLocale {
 final class QuotaSnapshotStore: @unchecked Sendable {
     static let shared = QuotaSnapshotStore()
 
-    private struct SourceFile {
+    struct SourceFile {
         let url: URL
         let kind: Kind
         enum Kind { case widgetSnapshot, membershipSummary }
     }
 
-    private var sources: [SourceFile] = []
+    private let lock = NSLock()
+    private let sources: [SourceFile]
     private var lastMTimes: [URL: Date] = [:]
     private var cache: [String: ProviderRingData] = [:]
     private var topRecommendedKey: String?
     private var dirWatchers: [DispatchSourceFileSystemObject] = []
-    var onChange: (() -> Void)?
+    private var _onChange: (() -> Void)?
 
-    private init() {
-        self.sources = Self.discoverSources()
+    var onChange: (() -> Void)? {
+        get { self.lock.withLock { self._onChange } }
+        set { self.lock.withLock { self._onChange = newValue } }
+    }
+
+    init(sources: [SourceFile]? = nil, watchDirectories: Bool = true) {
+        self.sources = sources ?? Self.discoverSources()
         self.reloadIfNeeded(force: true)
-        self.startWatchingDirectories()
+        if watchDirectories {
+            self.startWatchingDirectories()
+        }
     }
 
     private static func discoverSources() -> [SourceFile] {
@@ -104,11 +112,29 @@ final class QuotaSnapshotStore: @unchecked Sendable {
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? home.appendingPathComponent("Library/Application Support", isDirectory: true)
 
-        // 1. Optional membership summary JSON (if present)
-        let summaryURL = appSupport
-            .appendingPathComponent("会员额度看板", isDirectory: true)
-            .appendingPathComponent("codexbar-summary.json")
-        found.append(SourceFile(url: summaryURL, kind: .membershipSummary))
+        // 1. Optional membership summary JSON (explicit config -> CodexBar dir -> legacy dir if present)
+        if let customRaw = ProcessInfo.processInfo.environment["ORBITBAR_SUMMARY_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !customRaw.isEmpty
+        {
+            let expanded = (customRaw as NSString).expandingTildeInPath
+            found.append(SourceFile(url: URL(fileURLWithPath: expanded), kind: .membershipSummary))
+        } else if let defaultsRaw = UserDefaults.standard.string(forKey: "OrbitBarSummaryPath")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+            !defaultsRaw.isEmpty
+        {
+            let expanded = (defaultsRaw as NSString).expandingTildeInPath
+            found.append(SourceFile(url: URL(fileURLWithPath: expanded), kind: .membershipSummary))
+        }
+        found.append(SourceFile(
+            url: appSupport.appendingPathComponent("CodexBar", isDirectory: true).appendingPathComponent("codexbar-summary.json"),
+            kind: .membershipSummary))
+        let legacySummaryDir = appSupport.appendingPathComponent("会员额度看板", isDirectory: true)
+        if fm.fileExists(atPath: legacySummaryDir.path) {
+            found.append(SourceFile(
+                url: legacySummaryDir.appendingPathComponent("codexbar-summary.json"),
+                kind: .membershipSummary))
+        }
 
         // 2. Upstream CodexBar App Group widget-snapshot.json
         let groupRoot = home.appendingPathComponent("Library/Group Containers", isDirectory: true)
@@ -170,6 +196,7 @@ final class QuotaSnapshotStore: @unchecked Sendable {
     @discardableResult
     func reloadIfNeeded(force: Bool = false) -> Bool {
         let fm = FileManager.default
+        let prevMTimes = self.lock.withLock { self.lastMTimes }
         var anyChanged = force
         var latestMTimes: [URL: Date] = [:]
 
@@ -178,10 +205,13 @@ final class QuotaSnapshotStore: @unchecked Sendable {
                let mtime = attrs[.modificationDate] as? Date
             {
                 latestMTimes[src.url] = mtime
-                if self.lastMTimes[src.url] != mtime {
+                if prevMTimes[src.url] != mtime {
                     anyChanged = true
                 }
             }
+        }
+        if Set(latestMTimes.keys) != Set(prevMTimes.keys) {
+            anyChanged = true
         }
         guard anyChanged else { return false }
 
@@ -221,23 +251,29 @@ final class QuotaSnapshotStore: @unchecked Sendable {
             }
         }
 
-        self.lastMTimes = latestMTimes
-        if !merged.isEmpty {
-            self.cache = merged
+        self.lock.withLock {
+            self.lastMTimes = latestMTimes
+            if latestMTimes.isEmpty {
+                self.cache = [:]
+            } else if !merged.isEmpty {
+                self.cache = merged
+            }
+            self.topRecommendedKey = recKey
         }
-        self.topRecommendedKey = recKey
         return true
     }
 
     func ringData(forTitle title: String) -> ProviderRingData? {
-        return self.cache[Self.canonicalKey(forTitle: title)]
+        let key = Self.canonicalKey(forTitle: title)
+        return self.lock.withLock { self.cache[key] }
     }
 
     func statusBarRingData(selectedTitle: String?) -> ProviderRingData? {
+        let (snapshot, recKey) = self.lock.withLock { (self.cache, self.topRecommendedKey) }
         if let title = selectedTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             let lower = title.lowercased()
             if lower != "overview" && lower != "总览",
-               let hit = self.cache[Self.canonicalKey(forTitle: title)]
+               let hit = snapshot[Self.canonicalKey(forTitle: title)]
             {
                 return hit
             }
@@ -245,15 +281,15 @@ final class QuotaSnapshotStore: @unchecked Sendable {
             let wasOverview = UserDefaults.standard.bool(forKey: "mergedMenuLastSelectedWasOverview")
             if !wasOverview,
                let saved = UserDefaults.standard.string(forKey: "selectedMenuProvider"),
-               let hit = self.cache[Self.canonicalKey(forTitle: saved)]
+               let hit = snapshot[Self.canonicalKey(forTitle: saved)]
             {
                 return hit
             }
         }
-        if let top = self.topRecommendedKey, let hit = self.cache[top] {
+        if let top = recKey, let hit = snapshot[top] {
             return hit
         }
-        return self.cache["claude"] ?? self.cache["antigravity"] ?? self.cache["codex"] ?? self.cache.values.first
+        return snapshot["claude"] ?? snapshot["antigravity"] ?? snapshot["codex"] ?? snapshot.values.first
     }
 
     static func canonicalKey(forTitle title: String) -> String {
@@ -277,7 +313,7 @@ final class QuotaSnapshotStore: @unchecked Sendable {
 
     // MARK: Upstream CodexBar widget-snapshot.json parser
 
-    private static func parseWidgetSnapshot(_ obj: [String: Any]) -> [String: ProviderRingData] {
+    static func parseWidgetSnapshot(_ obj: [String: Any]) -> [String: ProviderRingData] {
         guard let entries = obj["entries"] as? [[String: Any]] else { return [:] }
         var result: [String: ProviderRingData] = [:]
 
@@ -386,7 +422,7 @@ final class QuotaSnapshotStore: @unchecked Sendable {
         let shortLabel: String?
     }
 
-    private static func parseMembershipAccounts(_ accounts: [String: [String: Any]]) -> [String: ProviderRingData] {
+    static func parseMembershipAccounts(_ accounts: [String: [String: Any]]) -> [String: ProviderRingData] {
         var grouped: [String: [PoolSample]] = [:]
         var displayNames: [String: String] = [:]
 
@@ -413,11 +449,24 @@ final class QuotaSnapshotStore: @unchecked Sendable {
                     else { continue }
 
                     let clamped = max(0, min(100, val))
-                    let lower = label.lowercased()
-                    if lower.contains("5") || lower.contains("小时") || lower.contains("hour") || lower.contains("session") {
+                    let lower = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let isShortHourly = lower.contains("5h")
+                        || lower.contains("5小时")
+                        || lower.contains("5 小时")
+                        || lower.contains("小时")
+                        || lower.contains("hour")
+                        || lower.contains("session")
+                    let isShortDaily = lower.contains("daily")
+                        || lower == "日"
+                        || lower == "1d"
+                        || lower == "1 day"
+                        || lower == "1天"
+                        || lower.contains("今日")
+                        || lower.contains("当日")
+                    if isShortHourly {
                         shPct = clamped
                         shLabel = label
-                    } else if lower.contains("日") || lower.contains("day") {
+                    } else if isShortDaily {
                         if shPct == nil {
                             shPct = clamped
                             shLabel = label
@@ -1167,6 +1216,23 @@ private enum OrbitSwizzler {
         Self.swizzleStackedToggleButton()
     }
 
+    private static func installIMP(
+        _ newIMP: IMP,
+        on cls: AnyClass,
+        selector: Selector,
+        method: Method,
+        origIMP: IMP
+    ) {
+        let superIMP = class_getSuperclass(cls)
+            .flatMap { class_getInstanceMethod($0, selector) }
+            .map { method_getImplementation($0) }
+        if superIMP == origIMP {
+            class_addMethod(cls, selector, newIMP, method_getTypeEncoding(method))
+        } else {
+            method_setImplementation(method, newIMP)
+        }
+    }
+
     private static func swizzleMenuItemAboutTitle() {
         // Rewrite "About CodexBar (vX.Y.Z)" -> "About OrbitBar v0.1.0 · CodexBar vX.Y.Z"
         // before NSMenu measures menu item width.
@@ -1213,8 +1279,8 @@ private enum OrbitSwizzler {
             gOrigStatusButtonSetImage = orig
 
             let block: @convention(block) (NSButton, NSImage?) -> Void = { btn, incoming in
-                guard incoming != nil else {
-                    orig(btn, imgSel, nil)
+                guard incoming != nil, Thread.isMainThread else {
+                    orig(btn, imgSel, incoming)
                     return
                 }
                 let custom = MainActor.assumeIsolated {
@@ -1222,13 +1288,7 @@ private enum OrbitSwizzler {
                 }
                 orig(btn, imgSel, custom ?? incoming)
             }
-            let newIMP = imp_implementationWithBlock(block)
-            let superIMP = class_getSuperclass(cls).flatMap { class_getInstanceMethod($0, imgSel) }.map { method_getImplementation($0) }
-            if superIMP == origIMP {
-                class_addMethod(cls, imgSel, newIMP, method_getTypeEncoding(m))
-            } else {
-                method_setImplementation(m, newIMP)
-            }
+            Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: imgSel, method: m, origIMP: origIMP)
         }
 
         for sel in [#selector(NSView.viewDidChangeEffectiveAppearance), #selector(NSView.viewDidMoveToWindow)] {
@@ -1238,17 +1298,12 @@ private enum OrbitSwizzler {
                 let orig = unsafeBitCast(origIMP, to: ViewFn.self)
                 let block: @convention(block) (NSButton) -> Void = { btn in
                     orig(btn, sel)
+                    guard Thread.isMainThread else { return }
                     MainActor.assumeIsolated {
                         OrbitBarController.shared.refreshStatusButton(btn)
                     }
                 }
-                let newIMP = imp_implementationWithBlock(block)
-                let superIMP = class_getSuperclass(cls).flatMap { class_getInstanceMethod($0, sel) }.map { method_getImplementation($0) }
-                if superIMP == origIMP {
-                    class_addMethod(cls, sel, newIMP, method_getTypeEncoding(m))
-                } else {
-                    method_setImplementation(m, newIMP)
-                }
+                Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: sel, method: m, origIMP: origIMP)
             }
         }
     }
@@ -1262,7 +1317,7 @@ private enum OrbitSwizzler {
         let orig = unsafeBitCast(origIMP, to: Fn.self)
 
         let block: @convention(block) (AnyObject, NSView?) -> Void = { obj, view in
-            if let view, OrbitBarController.isSwitcherView(view) {
+            if let view, OrbitBarController.isSwitcherView(view), Thread.isMainThread {
                 MainActor.assumeIsolated {
                     OrbitBarController.shared.registerAndUpgrade(view)
                 }
@@ -1282,13 +1337,14 @@ private enum OrbitSwizzler {
             let orig = unsafeBitCast(origIMP, to: Fn.self)
             let block: @convention(block) (NSView) -> Void = { view in
                 orig(view, moveSel)
+                guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
                     if view.window != nil {
                         OrbitBarController.shared.registerAndUpgrade(view)
                     }
                 }
             }
-            method_setImplementation(m, imp_implementationWithBlock(block))
+            Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: moveSel, method: m, origIMP: origIMP)
         }
 
         let appSel = #selector(NSView.viewDidChangeEffectiveAppearance)
@@ -1298,11 +1354,12 @@ private enum OrbitSwizzler {
             let orig = unsafeBitCast(origIMP, to: Fn.self)
             let block: @convention(block) (NSView) -> Void = { view in
                 orig(view, appSel)
+                guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
                     OrbitBarController.shared.refreshRings(in: view)
                 }
             }
-            method_setImplementation(m, imp_implementationWithBlock(block))
+            Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: appSel, method: m, origIMP: origIMP)
         }
 
         let sizeSel = #selector(getter: NSView.intrinsicContentSize)
@@ -1312,6 +1369,7 @@ private enum OrbitSwizzler {
             let orig = unsafeBitCast(origIMP, to: Fn.self)
             let block: @convention(block) (NSView) -> NSSize = { view in
                 var size = orig(view, sizeSel)
+                guard Thread.isMainThread else { return size }
                 MainActor.assumeIsolated {
                     if let h = OrbitBarController.shared.upgradedHeight(for: view) {
                         size.height = h
@@ -1319,7 +1377,7 @@ private enum OrbitSwizzler {
                 }
                 return size
             }
-            method_setImplementation(m, imp_implementationWithBlock(block))
+            Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: sizeSel, method: m, origIMP: origIMP)
         }
     }
 
@@ -1333,17 +1391,12 @@ private enum OrbitSwizzler {
             let orig = unsafeBitCast(origIMP, to: StateFn.self)
             let block: @convention(block) (NSButton, NSControl.StateValue) -> Void = { btn, newState in
                 orig(btn, stateSel, newState)
+                guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
                     OrbitBarController.shared.refreshSingleButton(btn)
                 }
             }
-            let newIMP = imp_implementationWithBlock(block)
-            let superIMP = class_getSuperclass(cls).flatMap { class_getInstanceMethod($0, stateSel) }.map { method_getImplementation($0) }
-            if superIMP == origIMP {
-                class_addMethod(cls, stateSel, newIMP, method_getTypeEncoding(m))
-            } else {
-                method_setImplementation(m, newIMP)
-            }
+            Self.installIMP(imp_implementationWithBlock(block), on: cls, selector: stateSel, method: m, origIMP: origIMP)
         }
 
         let addSel = #selector(NSView.addSubview(_:))
@@ -1358,33 +1411,24 @@ private enum OrbitSwizzler {
                     subview.layer?.opacity = 0
                 }
             }
-            let newAddIMP = imp_implementationWithBlock(addBlock)
-            let superAddIMP = class_getSuperclass(cls).flatMap { class_getInstanceMethod($0, addSel) }.map { method_getImplementation($0) }
-            if superAddIMP == origAddIMP {
-                class_addMethod(cls, addSel, newAddIMP, method_getTypeEncoding(m))
-            } else {
-                method_setImplementation(m, newAddIMP)
-            }
+            Self.installIMP(imp_implementationWithBlock(addBlock), on: cls, selector: addSel, method: m, origIMP: origAddIMP)
         }
     }
 }
 
-private nonisolated(unsafe) var gDidInstallOrbit = false
+@MainActor
+private var gDidInstallOrbit = false
 
 @_cdecl("OrbitBarBootstrap")
 public func OrbitBarBootstrap() {
-    let tryInstall: @Sendable () -> Void = {
+    DispatchQueue.main.async {
+        _ = QuotaSnapshotStore.shared
+        _ = OrbitBarController.shared
         guard !gDidInstallOrbit else { return }
         if NSClassFromString("_TtC8CodexBar20ProviderSwitcherView") != nil {
             gDidInstallOrbit = true
             OrbitSwizzler.install()
         }
-    }
-    tryInstall()
-    DispatchQueue.main.async {
-        _ = QuotaSnapshotStore.shared
-        _ = OrbitBarController.shared
-        tryInstall()
     }
 }
 
