@@ -22,7 +22,7 @@ test:
 		Sources/OrbitBar.swift Tests/OrbitBarTests.swift -o $(TEST_BIN)
 	@$(TEST_BIN)
 	@python3 -m unittest discover -s Tests -v
-	@bash -n Scripts/install.sh Scripts/uninstall.sh
+	@for f in Scripts/install.sh Scripts/uninstall.sh; do bash -n "$$f" || exit 1; done
 
 install:
 	@chmod +x Scripts/install.sh Scripts/uninstall.sh Scripts/patch_macho.py
